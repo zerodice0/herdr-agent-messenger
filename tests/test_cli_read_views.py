@@ -151,6 +151,31 @@ class ReadCliTest(unittest.TestCase):
         ssh.chmod(0o700)
         return failure
 
+    def test_repo_main_claim_cli_fills_empty_main_and_replaces_in_two_steps(self):
+        completed, shown = self.cli("repo", "show")
+        self.assertNotIn("main", shown)
+        completed, claimed = self.cli("repo", "main", "claim", "--user-quote", "make this session main")
+        self.assertEqual(completed.returncode, 0, claimed)
+        self.assertEqual((claimed["outcome"], claimed["main_address"], claimed["main_source"],
+                          claimed["main_pinned_by"]),
+                         ("claimed", "alpha/" + self.sender["alias"], "pinned", "session"))
+        self.assertEqual(claimed["main"], {"host": "alpha", "terminal_id": "term-a"})
+        self.assertIn("agents", claimed)
+        self.assertNotIn("settings", claimed)
+        other = {**self.environment, "HERDR_PANE_ID": self.recipient["pane_id"], "HERDR_TERMINAL_ID": "term-b"}
+        completed, refused = self.cli("repo", "main", "claim", "--user-quote", "me", environment=other)
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertEqual(refused["error"]["code"], "main_exists")
+        completed, request = self.cli("repo", "main", "claim", "--user-quote", "switch",
+                                      "--replace", claimed["main_address"], environment=other)
+        self.assertEqual(completed.returncode, 0, request)
+        self.assertEqual(set(request), {"outcome", "current_main", "code", "expires_in_seconds", "next"})
+        completed, same_turn = self.cli("repo", "main", "claim", "--replace", claimed["main_address"],
+                                        "--confirm", request["code"], environment=other)
+        self.assertEqual(same_turn["error"]["code"], "confirm_same_turn")
+        completed, verbose = self.cli("repo", "main", "claim", "--verbose")
+        self.assertEqual(verbose["outcome"], "already_main")
+
     def test_mail_dismiss_cli_atomic_flags_audit_and_read_projections(self):
         first = self.mail.send(self.sender, self.recipient, body="First closed terminal")
         second = self.mail.send(self.sender, self.recipient, body="Second closed terminal")

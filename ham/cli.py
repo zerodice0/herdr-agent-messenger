@@ -1616,6 +1616,12 @@ def main(
                 payload = compact_urgent_payload(payload)
             elif command == "mail" and arguments.mail_command == "dismiss":
                 payload = compact_dismiss_payload(payload)
+            elif command == "repo" and getattr(arguments, "repo_command", "show") == "main":
+                claim_keys = ("outcome", "main_address", "role_workspace_id", "previous_main",
+                              "previous_main_notified", "current_main", "code", "expires_in_seconds", "next",
+                              "warnings")
+                claim = {key: payload[key] for key in claim_keys if key in payload}
+                payload = {**compact_repo_payload(payload), **claim} if "agents" in payload else claim
             elif command == "repo":
                 payload = compact_repo_payload(payload)
         _write_json(payload)

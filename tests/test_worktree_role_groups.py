@@ -2,11 +2,13 @@
 import tests.ham_test_support as ham_test_support  # Protect the live ledger before product imports.
 
 import copy
+import json
 from pathlib import Path
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -705,3 +707,205 @@ class WorktreeRoleGroupsTest(unittest.TestCase):
             self.assertEqual(
                 {table: [tuple(row) for row in connection.execute(f"SELECT * FROM {table}")] for table in tables},
                 before)
+
+    # session main claim -------------------------------------------------------------------
+    def agent(self, terminal):
+        return next(row for row in self.registry.list() if row["terminal_id"] == terminal and row["active"])
+
+    def claim(self, terminal, **options):
+        return self.settings.claim_main(self.agent(terminal), **options)
+
+    def claim_log(self, terminal):
+        with self.store.read() as connection:
+            return [json.loads(row[0]) for row in connection.execute(
+                "SELECT value FROM status_log WHERE agent_id=? AND field='main_claim' ORDER BY seq",
+                (self.agent(terminal)["agent_id"],))]
+
+    def finish_turn(self, terminal, at=None):
+        with self.store.transaction() as connection:
+            connection.execute("INSERT INTO status_log(agent_id,field,value,at) VALUES (?,'turn_state','done',?)",
+                               (self.agent(terminal)["agent_id"], time.time() + 1 if at is None else at))
+
+    def two_main_checkout_agents(self):
+        agents = self.register(self.snapshot(("main", "anchor", "main-checkout"),
+                                             ("second", "anchor", "main-checkout")))
+        self.assertIsNone(self.show("anchor")["main"])
+        self.assertEqual({row["role"] for row in agents.values()}, {"worker"})
+
+    def test_session_claim_fills_only_an_empty_role_group(self):
+        self.two_main_checkout_agents()
+        self.assert_error("user_quote_required", lambda: self.claim("second"))
+        self.assert_error("user_quote_required", lambda: self.claim("second", user_quote=" \x07 "))
+        self.assert_error("invalid_request", lambda: self.claim("second", confirm="123456"))
+        result = self.claim("second", user_quote="이 세션을 메인으로 지정해")
+        self.assertEqual((result["outcome"], result["main_address"], result["previous_main"]),
+                         ("claimed", "alpha/" + self.agent("second")["alias"], None))
+        shown = self.show("anchor")
+        self.assertEqual((shown["main"], shown["main_source"], shown["main_pinned_by"]),
+                         (self.target("second"), "pinned", "session"))
+        self.assertEqual(compact_repo_payload(self.registry.repo_show(self.repo_id, "alpha", "anchor"))["main_pinned_by"],
+                         "session")
+        self.assertEqual({row["terminal_id"]: row["role"] for row in self.registry.list()},
+                         {"main": "worker", "second": "main"})
+        self.assertEqual(self.claim_log("second"), [{"state": "claimed", "repo_id": self.repo_id, "anchor": "anchor",
+                                                     "previous": None, "quote": "이 세션을 메인으로 지정해"}])
+        self.assertEqual(self.claim("second")["outcome"], "already_main")
+        self.assert_error("main_exists", lambda: self.claim("main", user_quote="make me main"))
+        self.assertEqual(self.show("anchor")["main"], self.target("second"))
+
+    def test_session_claim_needs_participation_and_respects_auto_main(self):
+        self.register(self.snapshot(("main", "anchor", "main-checkout")))
+        self.assertEqual(self.claim("main", user_quote="x")["outcome"], "already_main")
+        self.register(self.snapshot(("main", "anchor", "main-checkout"), ("second", "anchor", "main-checkout")))
+        self.assert_error("main_exists", lambda: self.claim("second", user_quote="x"))
+        self.mutate("mode", "off")
+        self.assert_error("mode_off", lambda: self.claim("second", user_quote="x"))
+
+    def test_replacement_needs_a_code_from_a_later_turn_and_an_unchanged_main(self):
+        self.two_main_checkout_agents()
+        self.claim("second", user_quote="second is main")
+        second = "alpha/" + self.agent("second")["alias"]
+        self.assert_error("main_changed", lambda: self.claim("main", user_quote="x", replace="alpha/main"))
+        self.assert_error("target_out_of_scope", lambda: self.claim("main", user_quote="x", replace="beta/second"))
+        self.assert_error("user_quote_required", lambda: self.claim("main", replace=second))
+        self.assert_error("confirm_missing", lambda: self.claim("main", replace=second, confirm="000000"))
+        request = self.claim("main", user_quote="main으로 바꿔", replace=second)
+        self.assertEqual((request["outcome"], request["current_main"]), ("confirm_required", second))
+        self.assertRegex(request["code"], r"^\d{6}$")
+        self.assertIn("end this turn", request["next"])
+        self.assertEqual(self.show("anchor")["main"], self.target("second"))
+        # Same turn: no idle/done seen after the request.
+        self.assert_error("confirm_same_turn", lambda: self.claim("main", replace=second, confirm=request["code"]))
+        self.finish_turn("main")
+        wrong = "000000" if request["code"] != "000000" else "111111"
+        self.assert_error("confirm_mismatch", lambda: self.claim("main", replace=second, confirm=wrong))
+        self.assert_error("confirm_missing", lambda: self.claim("main", replace=second, confirm=request["code"]))
+        request = self.claim("main", user_quote="main으로 바꿔", replace="second")
+        self.finish_turn("main")
+        result = self.claim("main", replace=second, confirm=" " + request["code"] + " ")
+        self.assertEqual((result["outcome"], result["previous_main"], result["previous"]),
+                         ("replaced", second, self.target("second")))
+        shown = self.show("anchor")
+        self.assertEqual((shown["main"], shown["main_pinned_by"]), (self.target("main"), "session"))
+        self.assertEqual({row["terminal_id"]: row["role"] for row in self.registry.list()},
+                         {"main": "main", "second": "worker"})
+        self.assertEqual(self.claim_log("main")[-1], {"state": "replaced", "repo_id": self.repo_id, "anchor": "anchor",
+                                                      "previous": self.target("second"), "quote": "main으로 바꿔"})
+        self.assert_error("confirm_missing", lambda: self.claim("second", replace="main", confirm=request["code"]))
+
+    def test_replacement_is_refused_when_the_main_changed_or_the_code_expired(self):
+        self.register(self.snapshot(("main", "anchor", "main-checkout"), ("second", "anchor", "main-checkout"),
+                                    ("other", "anchor", "main-checkout")))
+        self.claim("second", user_quote="second")
+        request = self.claim("main", user_quote="switch", replace="alpha/second")
+        self.finish_turn("main")
+        self.mutate("main", self.target("other"), "anchor")
+        self.assert_error("main_changed", lambda: self.claim("main", replace="alpha/second", confirm=request["code"]))
+        request = self.claim("main", user_quote="switch", replace="alpha/other")
+        self.finish_turn("main")
+        later = time.time() + 601
+        with mock.patch("ham.ledger.settings.time.time", return_value=later):
+            self.assert_error("confirm_expired", lambda: self.claim("main", replace="alpha/other", confirm=request["code"]))
+        self.assertEqual(self.show("anchor")["main"], self.target("other"))
+
+    def test_cli_replacement_notifies_the_previous_main(self):
+        from argparse import Namespace
+        from ham.ledger import cli as ledger_cli
+        self.two_main_checkout_agents()
+        mailbox = Mailbox(self.store, {"HERDR_AGENT_LEDGER_AUTOSTART": "0"})
+        call = lambda terminal, **options: ledger_cli._claim_main(
+            self.store, self.registry, mailbox, self.agent(terminal),
+            Namespace(**{"user_quote": None, "replace": None, "confirm": None, **options}), {})
+        first = call("second", user_quote="second")
+        self.assertEqual((first["outcome"], first["main"]), ("claimed", self.target("second")))
+        self.assertNotIn("previous_main_notified", first)
+        request = call("main", user_quote="switch", replace="alpha/second")
+        self.assertNotIn("agents", request)
+        self.finish_turn("main")
+        result = call("main", replace="alpha/second", confirm=request["code"])
+        self.assertEqual((result["outcome"], result["previous_main_notified"], result["main"]),
+                         ("replaced", True, self.target("main")))
+        self.assertNotIn("previous", result)
+        inbox = mailbox.read(self.agent("second"))
+        notice = [row for row in inbox["messages"] if "HAM main changed" in row["body"]]
+        self.assertEqual(len(notice), 1)
+        self.assertEqual(notice[0]["kind"], "fyi")
+        self.assertIn(result["main_address"], notice[0]["body"])
+
+    def test_claim_parser(self):
+        import argparse
+        from ham.ledger import cli as ledger_cli
+        parser = argparse.ArgumentParser()
+        ledger_cli.add_parsers(parser.add_subparsers(dest="command"))
+        parsed = parser.parse_args(["repo", "main", "claim", "--replace", "alpha/x", "--confirm", "123456"])
+        self.assertEqual((parsed.repo_command, parsed.main_command, parsed.replace, parsed.confirm, parsed.user_quote),
+                         ("main", "claim", "alpha/x", "123456", None))
+        self.assertEqual(parser.parse_args(["repo", "show"]).repo_command, "show")
+
+    # auto incumbent across Herdr restore ---------------------------------------------------
+    def test_restored_auto_incumbent_follows_the_same_pane_and_client(self):
+        first = ("main", "anchor", "main-checkout")
+        sibling = ("second", "anchor", "main-checkout")
+        self.register(self.snapshot(first))
+        self.register(self.snapshot(first, sibling))
+        self.assertEqual(self.show("anchor")["main"], self.target("main"))
+        restored = self.on_pane(self.snapshot(("other", *first[1:]), sibling), "other", "p-main")
+        self.herdr.terminals["p-main"] = "other"
+        agents = self.register(restored)
+        self.assertEqual({key: row["role"] for key, row in agents.items()}, {"other": "main", "second": "worker"})
+        self.assertEqual([row["terminal_id"] for row in self.incumbents()], ["other"])
+        shown = self.show("anchor")
+        self.assertEqual((shown["main"], shown["main_source"]), (self.target("other"), "auto"))
+
+    def test_restored_auto_incumbent_is_dropped_when_continuity_is_unclear(self):
+        first = ("main", "anchor", "main-checkout")
+        sibling = ("second", "anchor", "main-checkout")
+        for case in ("client changed", "different pane", "caller-only refresh"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.register(self.snapshot(first))
+                self.register(self.snapshot(first, sibling))
+                restored = self.snapshot(("other", *first[1:]), sibling)
+                if case != "different pane":
+                    self.on_pane(restored, "other", "p-main")
+                    self.herdr.terminals["p-main"] = "other"
+                if case == "client changed":
+                    restored["agents"][0]["agent"] = "codex"
+                if case == "caller-only refresh":
+                    with mock.patch("ham.ledger.status.live_snapshot", return_value=restored), \
+                            mock.patch.object(self.registry, "_resolve_terminal", return_value="other"):
+                        self.registry.refresh_context({"HERDR_TERMINAL_ID": "other"})
+                    self.assertEqual([row["terminal_id"] for row in self.incumbents()], ["main"])
+                    self.register(restored)
+                    self.assertEqual(self.show("anchor")["main"], self.target("other"))
+                    continue
+                agents = self.register(restored)
+                self.assertEqual({row["role"] for row in agents.values()}, {"worker"})
+                self.assertEqual(self.incumbents(), [])
+                self.assertIsNone(self.show("anchor")["main"])
+
+    def test_peer_session_stamp_is_only_valid_for_a_main_and_stays_workspace_local(self):
+        self.two_main_checkout_agents()
+        stamp = {"repo_id": self.repo_id, "field": "main", "value": self.target("second"), "version": 3,
+                 "origin_host": "beta", "changed_by": "session", "changed_at": 1.0}
+        self.assertEqual(self.settings.accept(stamp, "beta")["ignored"], "workspace_local")
+        self.assertIsNone(self.show("anchor")["main"])
+        for field, value in (("mode", "auto"), ("main", None), ("members", [])):
+            with self.subTest(field=field):
+                self.assert_error("invalid_setting", lambda: self.settings.accept(
+                    {**stamp, "field": field, "value": value}, "beta"))
+
+    def test_cli_replacement_reports_an_unreachable_previous_main(self):
+        from argparse import Namespace
+        from ham.ledger import cli as ledger_cli
+        self.two_main_checkout_agents()
+        self.claim("second", user_quote="second")
+        request = self.claim("main", user_quote="switch", replace="alpha/second")
+        self.finish_turn("main")
+        mailbox = mock.Mock()
+        mailbox.send.side_effect = LedgerError("recipient_absent", "gone")
+        result = ledger_cli._claim_main(self.store, self.registry, mailbox, self.agent("main"),
+                                        Namespace(user_quote=None, replace="alpha/second", confirm=request["code"]), {})
+        self.assertEqual((result["outcome"], result["previous_main_notified"]), ("replaced", False))
+        self.assertIn({"code": "recipient_absent", "message": "gone"}, result["warnings"])
+        self.assertEqual(self.show("anchor")["main"], self.target("main"))

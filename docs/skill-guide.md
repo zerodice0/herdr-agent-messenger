@@ -574,7 +574,10 @@ Use a concrete `HOST/LABEL` when multiple groups have mains.
 The home is the first enabled canonical host and is deliberately read-only in
 the user UI; it does not elect or relay workspace mains. Mode/main/member/threshold
 mutations belong to the user UI service, not the agent CLI; there is no `repo set`
-or home-changing command. Local auto bootstrap does not wait for all peers.
+or home-changing command. The one exception is `repo main claim`: on the user's
+direct prompt, a session can make itself main of an empty role group, or replace
+the named main after a one-time code arrives in a later turn (see the skill
+reference **Session main claim**). Local auto bootstrap does not wait for all peers.
 Observed concurrent initial home proposals converge deterministically.
 
 Isolated verification can pin `peer add --remote-root /ABS/WORK_COPY
@@ -624,7 +627,8 @@ retained unchanged, not copied or deleted, and apply again if ungrouped.
   agent. All other group agents are workers. Ungrouped workspaces elect independently.
   Registry reconciliation alone records the terminal-keyed incumbent and clears
   it when inactive/out of scope/out of the anchor; native session restarts in the
-  same terminal preserve it. Manual/off ignore incumbency. Clearing a user pin
+  same terminal preserve it, and a full sweep after a Herdr restore moves it to the
+  unique same-client agent in the same pane. Manual/off ignore incumbency. Clearing a user pin
   permits incumbent/computed election again; user settings are not rewritten.
   `repo show.main_source` is read-only (`pinned`, `auto`, or null).
 

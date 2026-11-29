@@ -3479,7 +3479,9 @@ class MailboxApp:
         main_agent = next((agent for agent in self.agents()
                            if main and self.identity(agent) == (main["host"], main["terminal_id"])), main)
         result.extend([f"home: {settings.get('home_host') or 'unset'}",
-                       f"main source: {settings.get('main_source') or 'none'}",
+                       f"main source: {settings.get('main_source') or 'none'}"
+                       + (" (session claim)" if settings.get("main_source") == "pinned"
+                          and settings.get("main_pinned_by") == "session" else ""),
                        f"effective main: {self.address(main_agent) if main else '(none)'}",
                        f"fallback candidate (computed main): {json.dumps(settings.get('computed_main'), ensure_ascii=False)}",
                        f"propagation pending: {settings.get('propagation_pending', 0)}"])

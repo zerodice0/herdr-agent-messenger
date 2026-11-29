@@ -160,7 +160,14 @@ After a Herdr restart, HAM restores a saved main or member when the old terminal
 is gone and exactly one active agent occupies the same host, repository,
 workspace, pane, and role group. If a saved target has no active agent and
 cannot be restored, Settings warns you and `repo show` reports `main_missing`
-or `members_missing`. Use Settings to review the selection.
+or `members_missing`. Use Settings to review the selection. An auto-elected
+main also follows its restored pane when the agent client is the same.
+
+If you can only send prompts (for example from a phone), ask the session that
+should coordinate to make itself main. It runs `repo main claim`, which works
+only when the role group has no main. To replace an existing main, the session
+first shows a six-digit code; send that code in your next prompt to apply the
+change. The code guards against one-turn mistakes; it does not authenticate you.
 
 ![Mailbox Settings: mode, main, members, and wake thresholds](docs/images/mailbox-settings.png)
 

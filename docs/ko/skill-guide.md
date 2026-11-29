@@ -607,7 +607,10 @@ main을 새로 정하거나 home으로 대체하지 않습니다. main이 여러
 home은 처음 활성화한 canonical 호스트이며 사용자 UI에서 읽기 전용입니다.
 workspace main을 선출하거나 중계하지는 않습니다. mode/main/members/thresholds
 변경은 사용자 UI 서비스 전용이며 agent CLI에는 `repo set`이나 home 변경 명령이
-없습니다. 로컬 auto 초기화는 모든 peer의 접속을 기다리지 않습니다. 동시에 생긴
+없습니다. 예외는 `repo main claim` 하나입니다. 사용자가 그 세션에 직접 요청하면,
+세션은 main이 없는 역할 그룹에서 스스로 main이 될 수 있습니다. 기존 main을 바꿀
+때는 다음 턴에 받은 1회용 코드로 확인해야 합니다(스킬 reference의 **Session main
+claim** 참고). 로컬 auto 초기화는 모든 peer의 접속을 기다리지 않습니다. 동시에 생긴
 home 제안은 관찰된 뒤 결정적인 규칙으로 수렴합니다.
 
 격리 검증에는 `peer add --remote-root /ABS/WORK_COPY

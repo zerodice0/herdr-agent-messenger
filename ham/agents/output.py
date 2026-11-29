@@ -228,7 +228,7 @@ def compact_repo_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     compact = {key: payload[key] for key in ("repo_id", "host", "workspace_id", "mode")}
     if payload.get("requested_workspace_id") != payload["workspace_id"]:
         compact["requested_workspace_id"] = payload.get("requested_workspace_id")
-    for key in ("home_host", "main", "main_source", "members", "computed_main",
+    for key in ("home_host", "main", "main_source", "main_pinned_by", "members", "computed_main",
                 "main_missing", "members_missing", "conflicts", "propagation_pending"):
         if payload.get(key):
             compact[key] = payload[key]

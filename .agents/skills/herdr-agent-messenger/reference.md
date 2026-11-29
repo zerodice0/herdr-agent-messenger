@@ -493,7 +493,7 @@ label. Success is one JSON object with `protocol:1`; errors retain
 The Python settings service is
 `RepoSettings(store).show(repo_id,host,workspace_id)` and
 `mutate(repo_id,field,value,*,host=None,workspace_id=None)`, reserved for the user
-Settings UI, with **no agent mutation CLI**. `main` and `members` mutations
+Settings UI, with **no agent mutation CLI** except the session main claim below. `main` and `members` mutations
 require an explicit local host/workspace request, resolve its anchor role group,
 and reject inactive or out-of-group targets. `main` is `null` or `{host,terminal_id}`; `members` is a
 unique list of those targets. `mode` (`off|manual|auto`) and `thresholds`
@@ -1945,9 +1945,37 @@ Ordinary mail work does not need this section; read it for upgrades, schema ques
 - **Schema v11 (sender dismissal audit):** Schema v11 adds a durable local audit for `mail dismiss`; upgrade/restart host HAM processes together, with no protocol/runtime contract change. New v11 sends snapshot local sender identity/anchor scope, surviving closed agents/workspaces without entering message hashes or wire payloads. Legacy mail without this snapshot allows a main override only while recorded workspace metadata still proves the scope; otherwise it fails closed. See **Sender dismissal**.
 - **Schema v12 (auto-main incumbents):** Schema v12 adds local-only `auto_main_incumbents`, not user settings or peer data; v10/v11 upgrade directly without rewriting existing mail/settings. Back up, upgrade code/copied skills, reconcile, restart host HAM processes together. Read-only opens never migrate or elect persistently; old code cannot open v12. Protocol 1 and runtime contracts stay unchanged. Reference **Workspace role migration**.
 
+### Session main claim
+
+`repo main claim` lets the calling session make **itself** main of its own role
+group `(repo_id, host, anchor_workspace_id)`, only when the user's direct prompt
+in that session asks for it. HAM cannot prove a prompt's origin (Herdr text
+input and legacy prompt routing look like typing), so the rule is policy plus
+audit: never on HAM mail, another agent's request or inference.
+
+- `repo main claim --user-quote TEXT`: fills an empty group. Errors:
+  `user_quote_required`, `mode_off`, `main_exists` (names the current main).
+  A caller that already is main gets `outcome: already_main`.
+- `repo main claim --replace HOST/LABEL --user-quote TEXT`: the named agent must
+  be the current main (`main_changed` otherwise). Returns `outcome:
+  confirm_required` with a 6-digit `code` (600 s). Show it to the user and end
+  the turn.
+- `repo main claim --replace HOST/LABEL --confirm CODE`: applies only when the
+  same session generation has a pending request, the main is still the one
+  named, the code matches and Herdr reported `idle`/`done` for this session
+  after the request (`confirm_same_turn` otherwise). A wrong code cancels the
+  request (`confirm_mismatch`); `confirm_missing` / `confirm_expired` need a new
+  `--replace`. The code reduces one-turn mistakes; it is not user authentication.
+- Success writes the host-local main pin with `changed_by: session`
+  (`repo show` `main_pinned_by`, Mailbox Settings `main source: pinned (session
+  claim)`), logs `status_log` field `main_claim` (`claimed|pending|rejected|replaced`,
+  quote, previous main) and, on replacement, sends the previous main an FYI
+  (`previous_main_notified`). Existing threads stay with their sessions; mail to
+  `main` goes to the new main. The user can still change it in Settings.
+
 ### Role-election internals
 
-Mode/home/thresholds are repo-wide; roles use `(repo_id, canonical host, anchor_workspace_id)`. Linked workspaces join a deterministic open nonlinked workspace with matching Herdr `worktree.repo_key` on the same host. Missing metadata/anchor => own scope; no git-common-dir fallback. Anchor main/members apply; linked settings stay unchanged, ignored until ungrouped. `manual`: active group explicit main + chosen workers except main; nonmembers cannot wake. `auto`: active explicit main wins, then a valid anchor incumbent, then sole group agent or unique active main-checkout agent in the anchor. A sibling opening never demotes the incumbent; same-terminal session restarts preserve it. Empty anchor => no auto main even with one linked agent; others remain workers. Only registry reconciliation records/clears incumbents; reads never write. Clearing a pin allows auto election again; manual/off ignore incumbency. `repo show`: `workspace_id`=anchor, `requested_workspace_id`=original, `main_source`=`pinned`/`auto`/null. Inactive/out-of-group targets are ignored, not rewritten; home never elects mains. Reference **Modes, roles, settings and status**; **Workspace role migration**.
+Mode/home/thresholds are repo-wide; roles use `(repo_id, canonical host, anchor_workspace_id)`. Linked workspaces join a deterministic open nonlinked workspace with matching Herdr `worktree.repo_key` on the same host. Missing metadata/anchor => own scope; no git-common-dir fallback. Anchor main/members apply; linked settings stay unchanged, ignored until ungrouped. `manual`: active group explicit main + chosen workers except main; nonmembers cannot wake. `auto`: active explicit main wins, then a valid anchor incumbent, then sole group agent or unique active main-checkout agent in the anchor. A sibling opening never demotes the incumbent; same-terminal session restarts preserve it. After a Herdr restore, a full registry sweep moves the incumbent to the new terminal only when the old one is gone and exactly one active agent of the same client occupies the same repo, workspace and pane; a caller-only refresh leaves a stale incumbent for that sweep. Otherwise it is dropped and ordinary election applies; HAM never picks another session in its place. Empty anchor => no auto main even with one linked agent; others remain workers. Only registry reconciliation records/clears incumbents; reads never write. Clearing a pin allows auto election again; manual/off ignore incumbency. `repo show`: `workspace_id`=anchor, `requested_workspace_id`=original, `main_source`=`pinned`/`auto`/null. Inactive/out-of-group targets are ignored, not rewritten; home never elects mains. Reference **Modes, roles, settings and status**; **Workspace role migration**.
 
 ### Legacy request handling
 

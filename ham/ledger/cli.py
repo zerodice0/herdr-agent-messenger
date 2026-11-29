@@ -94,10 +94,18 @@ def add_parsers(subparsers: Any) -> None:
     handle.add_argument("--message", required=True, action="append", help="Message UUID; repeat for atomic batch handling.")
     handle.add_argument("--verbose", action="store_true", help="Include the full delivery receipt fields.")
 
-    repo = subparsers.add_parser("repo", help="Read coordination repository settings.")
-    repo_show = repo.add_subparsers(dest="repo_command", required=True).add_parser(
-        "show", help="Show this agent's repository and settings.")
+    repo = subparsers.add_parser("repo", help="Read coordination repository settings; claim main on user request.")
+    repo_commands = repo.add_subparsers(dest="repo_command", required=True)
+    repo_show = repo_commands.add_parser("show", help="Show this agent's repository and settings.")
     repo_show.add_argument("--verbose", action="store_true", help="Include full setting stamps and registry rows.")
+    repo_main = repo_commands.add_parser(
+        "main", help="Make this session its role group's main, only on the user's direct prompt to this session.")
+    main_claim = repo_main.add_subparsers(dest="main_command", required=True).add_parser(
+        "claim", help="Fill an empty main, or replace the named main in two steps (code, then --confirm).")
+    main_claim.add_argument("--user-quote", help="The user's direct request in this session, recorded for audit.")
+    main_claim.add_argument("--replace", metavar="HOST/LABEL", help="The current main; returns a one-time code.")
+    main_claim.add_argument("--confirm", metavar="CODE", help="Code from the user's next prompt; applies the replacement.")
+    main_claim.add_argument("--verbose", action="store_true", help="Include full setting stamps and registry rows.")
 
     ledger = subparsers.add_parser("ledger", help="Internal Python-owned mailbox services (JSON stdin where needed).")
     commands = ledger.add_subparsers(dest="ledger_command", required=True)
@@ -178,6 +186,35 @@ def _live_context(registry: AgentRegistry, snapshot: Mapping[str, Any],
         raise LedgerError("recipient_absent", "The calling terminal no longer has a live pane.")
     return {**agent, "pane_id": str(location.get("pane_id") or ""),
             "workspace_id": str(location.get("workspace_id") or "")}
+
+
+MAIN_CHANGED_NOTICE = ("HAM main changed: on the user's direct request, {new} is now the main of this role group "
+                       "({repo}, workspace {workspace}). You are a worker now; finish or hand over your "
+                       "coordination threads, and address new coordination to {new}.")
+
+
+def _claim_main(store: LedgerStore, registry: AgentRegistry, mailbox: Mailbox, sender: Mapping[str, Any],
+                arguments: argparse.Namespace, environment: Mapping[str, str] | None) -> dict[str, Any]:
+    from ham.ledger.settings import RepoSettings
+    result = RepoSettings(store, environment=environment).claim_main(
+        sender, user_quote=arguments.user_quote, replace=arguments.replace, confirm=arguments.confirm)
+    previous = result.pop("previous", None)
+    if previous is not None:
+        old = next((agent for agent in registry.list(sender["repo_id"])
+                    if agent["host"] == previous["host"] and agent["terminal_id"] == previous["terminal_id"]
+                    and agent["active"]), None)
+        try:
+            if old is None:
+                raise LedgerError("recipient_absent", "The previous main is no longer active.")
+            mailbox.send(sender, old, kind="fyi", body=MAIN_CHANGED_NOTICE.format(
+                new=result["main_address"], repo=sender["repo_id"], workspace=result["role_workspace_id"]))
+            result["previous_main_notified"] = True
+        except LedgerError as error:
+            result["previous_main_notified"] = False
+            result.setdefault("warnings", []).append({"code": error.code, "message": error.message})
+    if result["outcome"] in {"confirm_required", "already_main"}:
+        return result
+    return {**registry.repo_show(sender["repo_id"], sender["host"], sender["workspace_id"]), **result}
 
 
 def dispatch(arguments: argparse.Namespace, environment: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -411,9 +448,12 @@ def _dispatch(arguments: argparse.Namespace, environment: Mapping[str, str] | No
         return method(repo_id, arguments.limit, cursor=arguments.cursor)
     # Reads validate current evidence without updating status/bells. Mail
     # mutations still need the full recipient registry, not just the sender.
-    mutating = arguments.command == "mail" or (arguments.command == "inbox" and arguments.inbox_command == "handle")
+    mutating = (arguments.command == "mail" or (arguments.command == "inbox" and arguments.inbox_command == "handle")
+                or (arguments.command == "repo" and getattr(arguments, "repo_command", "show") == "main"))
     snapshot = registry.refresh(environment)[0] if mutating else live_snapshot(environment)
     sender = _live_context(registry, snapshot, environment)
+    if arguments.command == "repo" and getattr(arguments, "repo_command", "show") == "main":
+        return _claim_main(store, registry, mailbox, sender, arguments, environment)
     if arguments.command == "repo":
         return registry.repo_show(sender["repo_id"], sender["host"], sender["workspace_id"])
     if arguments.command == "inbox":

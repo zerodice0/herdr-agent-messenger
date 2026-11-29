@@ -730,7 +730,8 @@ class AgentRegistry:
             # that all other bindings are gone or that a replacement is unique.
             if terminals is None:
                 affected_scopes.update(settings.reconcile_restored_targets(connection, at, live_terminals))
-            affected_scopes.update(settings.reconcile_auto_main(connection, at))
+                affected_scopes.update(settings.reconcile_restored_incumbents(connection, at, live_terminals))
+            affected_scopes.update(settings.reconcile_auto_main(connection, at, authoritative=terminals is None))
             # A move, arrival or departure can change the derived main for every
             # survivor in both scopes, even when their own registry rows did not change.
             current_panes = {row["terminal_id"]: row["pane_id"] for row in connection.execute(
