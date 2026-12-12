@@ -337,7 +337,7 @@ class LedgerStatusDisplayTest(unittest.TestCase):
         agent = self.seed()
         with self.store.transaction() as connection:
             connection.executemany(
-                "INSERT INTO device_claims VALUES (?,?,?,?,?)",
+                "INSERT INTO device_claims(device_id,kind,label,agent_id,claimed_at) VALUES (?,?,?,?,?)",
                 [("serial", "phone", "Pixel", agent["agent_id"], 1.0),
                  ("emulator-5554", "emu", "5554", agent["agent_id"], 2.0)],
             )

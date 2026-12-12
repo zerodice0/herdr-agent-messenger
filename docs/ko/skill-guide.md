@@ -334,6 +334,11 @@ device list
 - `release`의 기본값은 `all`이며 **자신의 점유만** 모두 해제합니다. 종류와 선택적
   기기 ID로 범위를 좁힐 수 있지만 다른 에이전트의 점유는 해제하지 않습니다.
   해제에는 force 옵션이 없습니다.
+- pi-team 구성원 프로세스(`PI_TEAM_MEMBER=1`, `PI_TEAM_RUN_ID`)는 리드 pane 안의
+  별도 점유자입니다. pane은 지금처럼 프로세스 조상으로 확인하고, run ID는 리드와
+  구성원을 나누는 데만 씁니다. 그래서 서로가 잡은 기기에는 `device_claimed`가
+  나고, 해제는 자기 점유에만 적용됩니다. `PI_TEAM_RUN_DIR`의 `status.json`이
+  run 종료나 프로세스 종료를 보이거나 run 폴더가 사라지면 그 점유는 stale입니다.
 - 점유·해제는 Herdr를 갱신하고 terminal lock 안에서 호출자의 안정적인 terminal과
   세션 generation을 검증합니다. 상속된 `HERDR_PANE_ID`만으로는 충분하지 않습니다.
   정체성을 확인하지 못하거나 갱신이 실패하면 변경을 거부합니다.

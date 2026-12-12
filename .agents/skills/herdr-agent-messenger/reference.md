@@ -722,6 +722,19 @@ holders are stale, independent of whether the physical device is attached.
   `release phone`, `release emu`, or a kind plus device narrows the selection.
   There is no release force option.
 
+pi-team members: a process with `PI_TEAM_MEMBER=1` and a valid `PI_TEAM_RUN_ID`
+(`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, else `member_unidentified`) still resolves
+its pane by process ancestry; the run ID only splits holders inside that pane.
+The holder is (agent generation, member run), so another member of the same
+lead, and the lead itself, get `device_claimed`, and `release` affects only the
+caller's own holder. Claim rows and `holder` carry `member`; `holder` also has
+`member_state`. When `PI_TEAM_RUN_DIR` is `<...>/teams/<team>/runs/<run id>`,
+HAM reads its `status.json`: a state other than `starting`/`running`, a dead
+`pid` (`exited`) or a missing run folder (`missing`) makes the claim stale.
+An unreadable or absent status, or no usable run folder, leaves it live
+(`member_state:null`). Schema 14 adds `device_claims.member_run_id` and
+`member_run_dir`; peers receive `member` as an additive device field.
+
 New Android emulator claims (`emu` with `emulator-<port>` or a bare port) have a
 host-wide limit across repositories. `HERDR_AGENT_EMU_LIMIT` is read at claim time
 (default `3`; `0` or negative means unlimited). A noninteger value returns
@@ -1943,6 +1956,7 @@ Ordinary mail work does not need this section; read it for upgrades, schema ques
 - **Schema v9 (workspace metadata):** Schema v9 adds open-workspace metadata, including no-agent anchors, without moving existing settings. Protocol 1 stays unchanged; optional scope export metadata lets old peers consume computed roles. Old code cannot open v9 storage: upgrade/restart all host HAM processes and copied skills together; downgrade needs the backed-up database. OMP extension/Claude hook contracts are unchanged. Reference **Workspace role migration**.
 - **Schema v10 (FYI turn-end flag):** Schema v10 adds local `deliveries.fyi_turn_end` (default 0); existing v9 deliveries stay unflagged. Queued FYI becomes wake-eligible 600s after local enqueue (the FYI wake delay) without migration. Package cutover: all five hosts together, protocol 1 unchanged; refresh skills, reinstall enabled OMP/Claude runtimes, restart receiver/hook sessions and HAM workers/TUIs. Mixed peer paths fail; retry outbox after upgrade. Reference **Receiving runtimes**.
 - **Schema v11 (sender dismissal audit):** Schema v11 adds a durable local audit for `mail dismiss`; upgrade/restart host HAM processes together, with no protocol/runtime contract change. New v11 sends snapshot local sender identity/anchor scope, surviving closed agents/workspaces without entering message hashes or wire payloads. Legacy mail without this snapshot allows a main override only while recorded workspace metadata still proves the scope; otherwise it fails closed. See **Sender dismissal**.
+- **Schema v14 (device member holders):** Schema v14 adds nullable `device_claims.member_run_id` and `member_run_dir` for pi-team member holders; existing claims stay pane-agent claims. Old code cannot open v14: upgrade/restart host HAM processes and copied skills together. Protocol 1 is unchanged; `member` is an additive device field.
 - **Schema v12 (auto-main incumbents):** Schema v12 adds local-only `auto_main_incumbents`, not user settings or peer data; v10/v11 upgrade directly without rewriting existing mail/settings. Back up, upgrade code/copied skills, reconcile, restart host HAM processes together. Read-only opens never migrate or elect persistently; old code cannot open v12. Protocol 1 and runtime contracts stay unchanged. Reference **Workspace role migration**.
 
 ### Session main claim

@@ -660,5 +660,142 @@ class DeviceClaimsTest(unittest.TestCase):
             self.assertEqual(list(connection.iterdump()), before)
 
 
+    # pi-team members inside one pane -------------------------------------------------------
+    def member_run(self, run_id, state="running", pid=None, team="m-team"):
+        folder = self.root / "agent" / "teams" / team / "runs" / run_id
+        folder.mkdir(parents=True, exist_ok=True)
+        if state is not None:
+            (folder / "status.json").write_text(json.dumps({"v": 1, "state": state, "pid": pid or os.getpid()}))
+        return {"run_id": run_id, "run_dir": str(folder)}
+
+    def member_environment(self, run):
+        return {**self.environment, "PI_TEAM_MEMBER": "1", "PI_TEAM_RUN_ID": run["run_id"],
+                "PI_TEAM_RUN_DIR": run["run_dir"]}
+
+    def test_members_of_one_pane_are_separate_holders(self):
+        first, second = self.member_run("r-one-aaaaaa"), self.member_run("r-two-bbbbbb")
+        held = self.claim(member=first, now=10)["device"]
+        self.assertEqual((held["member"], held["holder"]["member"], held["holder"]["member_state"]),
+                         ("r-one-aaaaaa", "r-one-aaaaaa", "running"))
+        self.assertEqual(self.claim(member=first, label="Again", now=20)["device"]["claimed_at"], 10)
+        for holder in (second, None):
+            with self.subTest(holder=holder and holder["run_id"]):
+                with self.assertRaises(LedgerError) as raised:
+                    self.claim(member=holder)
+                self.assertEqual(raised.exception.code, "device_claimed")
+                self.assertIn("member r-one-aaaaaa", raised.exception.message)
+                self.assertEqual(raised.exception.holder["member"], "r-one-aaaaaa")
+        self.claim(device="lead-phone")
+        self.assertEqual(self.claims.release(self.agent(), member=second)["released"], [])
+        self.assertEqual([row["device_id"] for row in self.claims.release(self.agent())["released"]], ["lead-phone"])
+        with self.assertRaises(LedgerError) as raised:
+            self.claim(member=None)
+        self.assertEqual(raised.exception.code, "device_claimed")
+        released = self.claims.release(self.agent(), member=first)["released"]
+        self.assertEqual([row["device_id"] for row in released], ["serial"])
+        self.assertEqual(self.claim(member=second)["device"]["member"], "r-two-bbbbbb")
+
+    def test_ended_member_run_makes_its_claim_stale(self):
+        for state, pid, expected in (("done", None, "done"), ("stopped", None, "stopped"),
+                                     ("paused", None, "paused"), ("running", 2 ** 22 + 12345, "exited")):
+            with self.subTest(state=state):
+                run = self.member_run("r-end-" + state[:6].ljust(6, "x"), state="running")
+                self.claim(member=run, device="d-" + state)
+                (Path(run["run_dir"]) / "status.json").write_text(json.dumps({"v": 1, "state": state, "pid": pid}))
+                with self.store.read() as connection:
+                    row = next(row for row in device_rows(connection) if row["device_id"] == "d-" + state)
+                self.assertTrue(row["stale"])
+                self.assertEqual(row["holder"]["member_state"], expected)
+                replaced = self.claim("b", device="d-" + state)
+                self.assertTrue(replaced["replaced_stale"])
+        missing = self.member_run("r-gone-cccccc")
+        self.claim(member=missing, device="d-gone")
+        import shutil
+        shutil.rmtree(missing["run_dir"])
+        with self.store.read() as connection:
+            row = next(row for row in device_rows(connection) if row["device_id"] == "d-gone")
+        self.assertEqual((row["stale"], row["holder"]["member_state"]), (True, "missing"))
+
+    def test_unknown_member_status_keeps_the_claim_live(self):
+        unknown = self.member_run("r-unk-dddddd", state=None)
+        self.claim(member=unknown, device="d-unknown")
+        (Path(unknown["run_dir"]) / "other").write_text("x")
+        no_dir = {"run_id": "r-nodir-eeeeee", "run_dir": None}
+        self.claim(member=no_dir, device="d-nodir")
+        broken = self.member_run("r-bad-ffffff")
+        (Path(broken["run_dir"]) / "status.json").write_text("{not json")
+        self.claim(member=broken, device="d-broken")
+        with self.store.read() as connection:
+            rows = {row["device_id"]: row for row in device_rows(connection)}
+        for device in ("d-unknown", "d-nodir", "d-broken"):
+            with self.subTest(device=device):
+                self.assertFalse(rows[device]["stale"])
+                self.assertIsNone(rows[device]["holder"]["member_state"])
+        with self.assertRaises(LedgerError) as raised:
+            self.claim("b", device="d-nodir")
+        self.assertEqual(raised.exception.code, "device_claimed")
+
+    def test_member_identity_comes_from_pi_team_environment(self):
+        from ham.ledger.devices import device_member
+        run = self.member_run("r-env-aaaaaa")
+        self.assertIsNone(device_member(self.environment))
+        self.assertIsNone(device_member({**self.environment, "PI_TEAM_RUN_ID": "r-x", "PI_SUBAGENT_CHILD": "1"}))
+        self.assertEqual(device_member(self.member_environment(run)), run)
+        for bad in ("", "../x", "a b", "x" * 65):
+            with self.subTest(run_id=bad):
+                with self.assertRaises(LedgerError) as raised:
+                    device_member({**self.member_environment(run), "PI_TEAM_RUN_ID": bad})
+                self.assertEqual(raised.exception.code, "member_unidentified")
+        for directory in ("relative/teams/t/runs/r-env-aaaaaa", str(self.root / "runs" / "r-env-aaaaaa"),
+                          str(self.root / "teams" / "t" / "runs" / "other-run")):
+            with self.subTest(run_dir=directory):
+                self.assertEqual(device_member({**self.member_environment(run), "PI_TEAM_RUN_DIR": directory}),
+                                 {"run_id": "r-env-aaaaaa", "run_dir": None})
+
+    def test_cli_member_claim_list_board_and_release(self):
+        from ham.ledger.device_board import format_device_board
+        first, second = self.member_run("r-cli-aaaaaa"), self.member_run("r-cli-bbbbbb")
+        with mock.patch("ham.ledger.status.live_snapshot", return_value=self.snapshot):
+            held = device_operation(self.args("claim", "phone", "serial", "--label", "Pixel"),
+                                    self.member_environment(first))
+            self.assertEqual(held["device"]["holder"]["member"], "r-cli-aaaaaa")
+            self.assertEqual(held["device"]["holder"]["terminal_id"], "a")
+            with self.assertRaises(LedgerError) as raised:
+                device_operation(self.args("claim", "phone", "serial", "--label", "Pixel"),
+                                 self.member_environment(second))
+            self.assertEqual(raised.exception.code, "device_claimed")
+            self.assertEqual(device_operation(self.args("release"), self.environment)["released"], [])
+        listed = device_operation(self.args("list"), self.environment)["devices"][0]
+        self.assertEqual(listed["holder"]["member"], "r-cli-aaaaaa")
+        from ham.ledger.remote import RemoteLedger
+        exported = RemoteLedger(self.store, self.environment).status_export()
+        devices = [device for agent in exported["agents"] for device in agent["devices"]]
+        self.assertEqual(devices[0]["member"], "r-cli-aaaaaa")
+        from ham.ledger.device_board import device_board
+        board = device_board({"hosts": [{"host": "alpha", "agents": exported["agents"]}]})
+        self.assertIn("agent-a member r-cli-aaaaaa (p-a;", format_device_board(board))
+        with mock.patch("ham.ledger.status.live_snapshot", return_value=self.snapshot):
+            released = device_operation(self.args("release"), self.member_environment(first))["released"]
+        self.assertEqual([row["device_id"] for row in released], ["serial"])
+
+    def test_v13_ledger_gains_member_columns_and_keeps_claims(self):
+        self.claim()
+        with self.store.transaction() as connection:
+            connection.execute("CREATE TABLE old_claims AS SELECT device_id,kind,label,agent_id,claimed_at FROM device_claims")
+            connection.execute("DROP TABLE device_claims")
+            connection.execute("CREATE TABLE device_claims (device_id TEXT PRIMARY KEY, kind TEXT NOT NULL, "
+                               "label TEXT NOT NULL, agent_id TEXT NOT NULL REFERENCES agents(agent_id), "
+                               "claimed_at REAL NOT NULL)")
+            connection.execute("INSERT INTO device_claims SELECT * FROM old_claims")
+            connection.execute("DROP TABLE old_claims")
+            connection.execute("UPDATE ledger_meta SET value='13' WHERE key='schema_version'")
+        migrated = LedgerStore(environment=self.environment)
+        with migrated.read() as connection:
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(device_claims)")}
+            rows = device_rows(connection)
+        self.assertTrue({"member_run_id", "member_run_dir"} <= columns)
+        self.assertEqual([(row["device_id"], row["stale"], "member" in row) for row in rows], [("serial", False, False)])
+
+
 if __name__ == "__main__":
     unittest.main()

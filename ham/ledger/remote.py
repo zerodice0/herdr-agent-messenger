@@ -35,7 +35,7 @@ STATUS_AGENT_FIELDS = (
     "extension_present", "last_ham_label", "first_seen", "last_seen",
     "turn_state", "phase", "summary", "status_updated_at", "role", "role_workspace_id",
 )
-STATUS_DEVICE_FIELDS = ("kind", "label", "device_id", "claimed_at", "attached")
+STATUS_DEVICE_FIELDS = ("kind", "label", "device_id", "claimed_at", "attached", "member")
 
 
 class SSHTransport:

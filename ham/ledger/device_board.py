@@ -7,7 +7,7 @@ from typing import Any, Mapping
 
 PLATFORMS = ("android-device", "android-emulator", "ios-device", "ios-simulator", "unknown")
 HOLDER_FIELDS = ("agent_id", "alias", "pane_id", "terminal_id", "generation", "host",
-                 "repo_id", "workspace_id", "active", "live")
+                 "repo_id", "workspace_id", "active", "live", "member", "member_state")
 _UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _IOS_DEVICE = re.compile(r"(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{16}|[0-9a-fA-F]{40})")
 
@@ -80,6 +80,9 @@ def device_board(status_snapshot: Mapping[str, Any], *, now: float | None = None
             holder = claim.get("holder")
             if holder is not None:
                 holder = {key: holder[key] for key in HOLDER_FIELDS if key in holder}
+                # Per-agent exports carry a member run on the claim, not in the agent holder.
+                if claim.get("member") and not holder.get("member"):
+                    holder["member"] = claim["member"]
             stale = bool(claim.get("stale")) or (holder is not None and
                     (holder.get("live") is False or holder.get("active") is False))
             claimed_at = claim.get("claimed_at")
@@ -177,7 +180,8 @@ def format_device_board(board: Mapping[str, Any]) -> str:
             lines.append(f"  {platform} ({'?' if count is None else count})")
             for row in devices:
                 holder = row["holder"]
-                owner = (f"{text(holder.get('alias', '?'))} ({text(holder.get('pane_id', '?'))}; "
+                member = f" member {text(holder['member'])}" if holder and holder.get("member") else ""
+                owner = (f"{text(holder.get('alias', '?'))}{member} ({text(holder.get('pane_id', '?'))}; "
                          f"{text(holder.get('repo_id', '?'))})" if holder else "-")
                 identity = text(row["device_id"] or f"pid {row['process_pid']} (port unknown)")
                 label = f" [{text(row['label'])}]" if row["label"] else ""

@@ -1226,7 +1226,7 @@ class RemoteLedgerTest(unittest.TestCase):
         with store.transaction() as connection:
             connection.execute("UPDATE agent_status SET phase=?,summary=? WHERE agent_id=?",
                                ('Working', 'Peer setting', agent['agent_id']))
-            connection.execute("INSERT INTO device_claims VALUES (?,?,?,?,?)",
+            connection.execute("INSERT INTO device_claims(device_id,kind,label,agent_id,claimed_at) VALUES (?,?,?,?,?)",
                                ('phone-beta', 'phone', 'Pixel', agent['agent_id'], 1.0))
         envelope = self.services['alpha'].envelope(self.incoming_setting())
         project = LedgerDisplay.projection
@@ -1265,7 +1265,7 @@ class RemoteLedgerTest(unittest.TestCase):
         display = LedgerDisplay(store)
         with store.transaction() as connection:
             self.settings_for('beta')._apply(connection, self.incoming_setting(), source='alpha')
-            connection.execute("INSERT INTO device_claims VALUES (?,?,?,?,?)",
+            connection.execute("INSERT INTO device_claims(device_id,kind,label,agent_id,claimed_at) VALUES (?,?,?,?,?)",
                                ('phone-beta', 'phone', 'Pixel', self.agents['beta']['agent_id'], 1.0))
             with mock.patch.object(store, 'read', side_effect=AssertionError('Must reuse transaction')):
                 agent = registry.list(self.repo_id, connection=connection)[0]

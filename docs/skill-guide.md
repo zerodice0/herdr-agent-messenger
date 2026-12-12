@@ -308,6 +308,12 @@ device list
 - `release` defaults to `all`, meaning all **your own** claims. Specify a kind,
   then optionally a device to narrow the selection; it never releases another
   agent's claims, and has no force option.
+- A pi-team member process (`PI_TEAM_MEMBER=1` with `PI_TEAM_RUN_ID`) is its own
+  holder inside the lead's pane. The pane is still proven by process ancestry;
+  the run ID only separates the lead and its members, so each gets
+  `device_claimed` for the others' devices and releases only its own. The claim
+  becomes stale when the run's `status.json` under `PI_TEAM_RUN_DIR` shows the
+  run ended, its process exited, or the run folder is gone.
 - Claim/release refresh Herdr and prove the caller's stable terminal/session
   generation under the terminal lock. An inherited `HERDR_PANE_ID` alone is
   insufficient. Unresolved identity or failed refresh refuses the mutation.

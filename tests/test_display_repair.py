@@ -230,7 +230,7 @@ class DisplayRepairTest(unittest.TestCase):
     def test_held_device_tokens_repaired_and_released_devices_cleared(self):
         self.initialize()
         with self.store.transaction() as connection:
-            connection.executemany("INSERT INTO device_claims VALUES (?,?,?,?,?)", [
+            connection.executemany("INSERT INTO device_claims(device_id,kind,label,agent_id,claimed_at) VALUES (?,?,?,?,?)", [
                 ("serial", "phone", "Pixel", self.agent()["agent_id"], 1.0),
                 ("emulator-5554", "emu", "5554", self.agent()["agent_id"], 2.0),
             ])

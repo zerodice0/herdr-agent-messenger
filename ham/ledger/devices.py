@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+from pathlib import Path
 import re
 import sqlite3
 import subprocess
@@ -34,6 +35,63 @@ def _android_emulator(device_id: str) -> bool:
     return device_id.startswith("emulator-") and port.isdigit()
 
 
+MEMBER_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+MEMBER_STATUS_BYTES = 64 * 1024
+# pi-team run states (runtime/native/store.ts); anything else counts as ended.
+MEMBER_LIVE_STATES = frozenset({"starting", "running"})
+
+
+def device_member(environment: Mapping[str, str] | None = None) -> dict[str, str | None] | None:
+    """The pi-team member run inside the caller's pane, or None for the pane's own agent.
+
+    The pane is still proven by process ancestry; this only splits claims within it.
+    pi-team sets PI_TEAM_MEMBER=1, PI_TEAM_RUN_ID and PI_TEAM_RUN_DIR in member processes.
+    """
+    values = os.environ if environment is None else environment
+    if values.get("PI_TEAM_MEMBER") != "1":
+        return None
+    run_id = values.get("PI_TEAM_RUN_ID", "")
+    if not MEMBER_RUN_ID.fullmatch(run_id):
+        raise LedgerError("member_unidentified",
+                          "A pi-team member needs a valid PI_TEAM_RUN_ID to claim or release devices.")
+    run_dir = values.get("PI_TEAM_RUN_DIR") or None
+    if run_dir is not None:
+        path = Path(run_dir)
+        # Only a run folder of that run, <agent dir>/teams/<team>/runs/<run id>, is read for liveness.
+        if (not path.is_absolute() or path.name != run_id or path.parent.name != "runs"
+                or path.parent.parent.parent.name != "teams"):
+            run_dir = None
+    return {"run_id": run_id, "run_dir": run_dir}
+
+
+def member_state(run_dir: str | None) -> str | None:
+    """A member run's state from its pi-team status file: None when unknown (never stale)."""
+    if not run_dir:
+        return None
+    folder = Path(run_dir)
+    try:
+        if not folder.is_dir():
+            return "missing"
+        with open(folder / "status.json", "rb") as stream:
+            status = json.loads(stream.read(MEMBER_STATUS_BYTES + 1)[:MEMBER_STATUS_BYTES])
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return None
+    if not isinstance(status, dict) or not isinstance(status.get("state"), str):
+        return None
+    state = status["state"]
+    pid = status.get("pid")
+    if state in MEMBER_LIVE_STATES and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return "exited"
+        except OSError:
+            pass
+    return state
+
+
 def device_rows(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     # A pre-v6 peer/local ledger is unknown to callers, never migrated on a read.
     if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='device_claims'").fetchone() is None:
@@ -43,11 +101,24 @@ def device_rows(connection: sqlite3.Connection) -> list[dict[str, Any]]:
         "(a.active=1 AND a.generation=(SELECT max(b.generation) FROM agents b "
         "WHERE b.host=a.host AND b.terminal_id=a.terminal_id)) AS live "
         "FROM device_claims d JOIN agents a USING(agent_id) ORDER BY d.kind,d.device_id")
-    return [{"device_id": row["device_id"], "kind": row["kind"], "label": row["label"],
-             "claimed_at": row["claimed_at"],
-             "holder": {**{key: row[key] for key in HOLDER_FIELDS},
-                        "active": bool(row["active"]), "live": bool(row["live"])},
-             "stale": not bool(row["live"]), "attached": None} for row in rows]
+    result = []
+    for row in rows:
+        keys = row.keys()
+        member = row["member_run_id"] if "member_run_id" in keys else None
+        state = member_state(row["member_run_dir"]) if member else None
+        member_live = state is None or state in MEMBER_LIVE_STATES
+        holder = {**{key: row[key] for key in HOLDER_FIELDS if key in keys},
+                  "active": bool(row["active"]), "live": bool(row["live"]) and member_live}
+        if member:
+            holder.update(member=member, member_state=state)
+        result.append({"device_id": row["device_id"], "kind": row["kind"], "label": row["label"],
+                       "claimed_at": row["claimed_at"], **({"member": member} if member else {}),
+                       "holder": holder, "stale": not holder["live"], "attached": None})
+    return result
+
+
+def _same_holder(holder: Mapping[str, Any], agent_id: str, member: str | None) -> bool:
+    return holder["agent_id"] == agent_id and holder.get("member") == member
 
 
 def prune_stale(connection: sqlite3.Connection) -> set[str]:
@@ -235,8 +306,10 @@ class DeviceClaims:
 
     def claim(self, agent: Mapping[str, Any], kind: str, device: str, *, label: str | None = None,
               force: bool = False, environment: Mapping[str, str] | None = None,
-              now: float | None = None) -> dict[str, Any]:
+              now: float | None = None, member: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Claim for the pane's agent, or for one pi-team ``member`` run inside that pane."""
         device_id = normalize_device(kind, device)
+        run_id = member["run_id"] if member else None
         if label is None:
             label = device_id.removeprefix("emulator-") if kind == "emu" else device_id
             if kind == "phone" and _adb_like(device_id):
@@ -254,10 +327,11 @@ class DeviceClaims:
             current = check_generation(connection, self.store.host, agent["terminal_id"], agent["agent_id"], agent["generation"])
             rows = device_rows(connection)
             previous = next((row for row in rows if row["device_id"] == device_id), None)
-            other = previous is not None and previous["holder"]["agent_id"] != current["agent_id"]
+            other = previous is not None and not _same_holder(previous["holder"], current["agent_id"], run_id)
             if other and not previous["stale"] and not force:
                 holder = previous["holder"]
-                error = LedgerError("device_claimed", f"Device {device_id} is held by {holder['alias']} "
+                by_member = f" member {holder['member']}" if holder.get("member") else ""
+                error = LedgerError("device_claimed", f"Device {device_id} is held by {holder['alias']}{by_member} "
                                     f"({holder['host']}/{holder['pane_id']}) since {previous['claimed_at']}.")
                 error.holder = {**holder, "claimed_at": previous["claimed_at"]}
                 raise error
@@ -283,7 +357,9 @@ class DeviceClaims:
                         "limit": limit, "claim_count": len(claims), "process_count": process_count,
                         "holders": [{"alias": row["holder"]["alias"], "pane": row["holder"]["pane_id"],
                                      "device": row["device_id"], "label": row["label"],
-                                     "claimed_at": row["claimed_at"]} for row in claims],
+                                     "claimed_at": row["claimed_at"],
+                                     **({"member": row["member"]} if row.get("member") else {})}
+                                    for row in claims],
                         "untracked_processes": [process for process in others or []
                                                 if process["port"] is None
                                                 or f"emulator-{process['port']}" not in claimed_devices],
@@ -293,23 +369,29 @@ class DeviceClaims:
             if other and previous["holder"]["live"]:
                 panes.add(previous["holder"]["pane_id"])
             connection.execute(
-                "INSERT INTO device_claims VALUES (?,?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET "
-                "kind=excluded.kind,label=excluded.label,agent_id=excluded.agent_id,claimed_at=excluded.claimed_at",
-                (device_id, kind, label, current["agent_id"], previous["claimed_at"] if previous and not other else at))
+                "INSERT INTO device_claims(device_id,kind,label,agent_id,claimed_at,member_run_id,member_run_dir) "
+                "VALUES (?,?,?,?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET "
+                "kind=excluded.kind,label=excluded.label,agent_id=excluded.agent_id,claimed_at=excluded.claimed_at,"
+                "member_run_id=excluded.member_run_id,member_run_dir=excluded.member_run_dir",
+                (device_id, kind, label, current["agent_id"], previous["claimed_at"] if previous and not other else at,
+                 run_id, member.get("run_dir") if member else None))
             claimed = next(row for row in device_rows(connection) if row["device_id"] == device_id)
         self.registry._refresh_display(panes, environment=environment)
         return {"device": claimed, "replaced": previous if other else None,
                 "replaced_stale": bool(other and previous["stale"])}
 
     def release(self, agent: Mapping[str, Any], kind: str = "all", device: str | None = None, *,
-                environment: Mapping[str, str] | None = None) -> dict[str, Any]:
+                environment: Mapping[str, str] | None = None,
+                member: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Release only this holder's claims: the pane's agent or one pi-team member run."""
+        run_id = member["run_id"] if member else None
         if kind not in {"phone", "emu", "all"} or (device is not None and kind == "all"):
             raise LedgerError("invalid_device", "A device ID requires phone or emu kind.")
         device_id = normalize_device(kind, device) if device is not None else None
         with self.store.transaction((agent["terminal_id"],)) as connection:
             current = check_generation(connection, self.store.host, agent["terminal_id"], agent["agent_id"], agent["generation"])
             released = [row for row in device_rows(connection)
-                        if row["holder"]["agent_id"] == current["agent_id"]
+                        if _same_holder(row["holder"], current["agent_id"], run_id)
                         and (kind == "all" or row["kind"] == kind)
                         and (device_id is None or row["device_id"] == device_id)]
             panes = prune_stale(connection) | {current["pane_id"]}
@@ -337,11 +419,12 @@ def device_operation(arguments, environment=None) -> dict[str, Any]:
     # A failed snapshot must abort; cached claims cannot prove a holder is dead.
     snapshot, _ = registry.refresh(environment, prune_device_claims=False)
     agent = registry.resolve_context(environment, snapshot)
+    member = device_member(environment)
     claims = DeviceClaims(store, registry=registry)
     if arguments.device_command == "claim":
         result = claims.claim(agent, arguments.kind, arguments.device, label=arguments.label,
-                              force=arguments.force, environment=environment)
+                              force=arguments.force, environment=environment, member=member)
     else:
-        result = claims.release(agent, arguments.kind, arguments.device, environment=environment)
+        result = claims.release(agent, arguments.kind, arguments.device, environment=environment, member=member)
     from ham.ledger.worker import ensure_after_mutation
     return store.annotate(ensure_after_mutation(store, result, environment))

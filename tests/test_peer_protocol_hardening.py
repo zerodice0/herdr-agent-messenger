@@ -157,7 +157,8 @@ class PeerProtocolHardeningTest(unittest.TestCase):
         row = next(item for item in exported['agents'] if item['agent_id'] == agent['agent_id'])
         self.assertEqual(set(row), (set(STATUS_AGENT_FIELDS) - {'last_ham_label'}) | {'unread', 'devices'})
         self.assertNotIn('native_session_pid', row)
-        self.assertEqual(set(row['devices'][0]), set(STATUS_DEVICE_FIELDS))
+        # A pane agent's own claim has no member run; only a pi-team member claim exports one.
+        self.assertEqual(set(row['devices'][0]), set(STATUS_DEVICE_FIELDS) - {'member'})
         for workspace in exported['workspaces']:
             self.assertEqual(set(workspace), {'host', 'workspace_id', 'label'})
         # Old and current collaboration preflights require exact native-session

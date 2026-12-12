@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 from urllib.parse import quote
 import uuid
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 FINAL_STATES = frozenset({"handled", "withdrawn", "undeliverable"})
 STATE_RANK = {"pending": 0, "queued": 1, "delivered": 2, "handled": 3,
               "withdrawn": 4, "undeliverable": 4}
@@ -174,7 +174,7 @@ CREATE TABLE IF NOT EXISTS agent_status (
 CREATE TABLE IF NOT EXISTS device_claims (
  device_id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('phone','emu')),
  label TEXT NOT NULL, agent_id TEXT NOT NULL REFERENCES agents(agent_id),
- claimed_at REAL NOT NULL);
+ claimed_at REAL NOT NULL, member_run_id TEXT, member_run_dir TEXT);
 CREATE TABLE IF NOT EXISTS status_log (
  seq INTEGER PRIMARY KEY, agent_id TEXT NOT NULL, field TEXT NOT NULL,
  value TEXT NOT NULL, at REAL NOT NULL);
@@ -289,7 +289,7 @@ class LedgerStore:
                 existing = connection.execute(
                     "SELECT value FROM ledger_meta WHERE key='schema_version'").fetchone()
                 existing_version = int(existing[0]) if existing else 0
-                if existing and existing_version not in {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, SCHEMA_VERSION}:
+                if existing and existing_version not in {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, SCHEMA_VERSION}:
                     raise LedgerError("unsupported_schema", "This ledger requires a different HAM version.")
                 columns = {row["name"] for row in connection.execute("PRAGMA table_info(deliveries)")}
                 if "fyi_turn_end" not in columns:
@@ -324,6 +324,11 @@ class LedgerStore:
                                    ("content_bytes", "INTEGER")):
                     if name not in native_columns:
                         connection.execute(f"ALTER TABLE native_claims ADD COLUMN {name} {kind}")
+                device_columns = {row["name"] for row in connection.execute("PRAGMA table_info(device_claims)")}
+                for name in ("member_run_id", "member_run_dir"):
+                    if name not in device_columns:
+                        # Schema 14: a pi-team member run inside the holder pane's process tree.
+                        connection.execute(f"ALTER TABLE device_claims ADD COLUMN {name} TEXT")
                 agent_columns = {row["name"] for row in connection.execute("PRAGMA table_info(agents)")}
                 if "native_session_pid" not in agent_columns:
                     connection.execute("ALTER TABLE agents ADD COLUMN native_session_pid INTEGER")

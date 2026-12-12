@@ -307,7 +307,7 @@ class MailDismissTest(unittest.TestCase):
         upgraded = LedgerStore(self.store.directory, canonical_name="alpha")
         self.assertEqual(upgraded.host_uuid, self.store.host_uuid)
         self.assertEqual(upgraded.doctor()["schema_version"], SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 13)
+        self.assertEqual(SCHEMA_VERSION, 14)
         with upgraded.read() as connection:
             for table, rows in before.items():
                 self.assertEqual([tuple(row) for row in connection.execute(f"SELECT * FROM {table}")], rows)
