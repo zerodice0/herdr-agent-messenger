@@ -31,7 +31,9 @@ class DeviceClaimsTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.environment = {**os.environ, "HERDR_AGENT_LEDGER_DIR": str(self.root / "ledger"),
+        # A pi-team member running these tests must not turn the test pane agent into a member.
+        inherited = {key: value for key, value in os.environ.items() if not key.startswith("PI_TEAM_")}
+        self.environment = {**inherited, "HERDR_AGENT_LEDGER_DIR": str(self.root / "ledger"),
                             "HERDR_AGENT_LEDGER_AUTOSTART": "0", "HERDR_TERMINAL_ID": "a"}
         self.store = LedgerStore(environment=self.environment, canonical_name="alpha")
         self.registry = AgentRegistry(self.store)
@@ -734,6 +736,41 @@ class DeviceClaimsTest(unittest.TestCase):
         with self.assertRaises(LedgerError) as raised:
             self.claim("b", device="d-nodir")
         self.assertEqual(raised.exception.code, "device_claimed")
+
+    def test_only_known_ended_states_make_a_member_claim_stale(self):
+        from ham.ledger.devices import member_state
+        run = self.member_run("r-odd-aaaaaa")
+        status = Path(run["run_dir"]) / "status.json"
+        for state in ("queued", "resuming", "x" * 5000):
+            with self.subTest(state=state[:10]):
+                status.write_text(json.dumps({"v": 1, "state": state}))
+                self.assertIsNone(member_state(run["run_dir"]))
+        status.unlink()
+        os.mkfifo(status)
+        self.assertIsNone(member_state(run["run_dir"]))
+        status.unlink()
+        status.symlink_to(self.root / "elsewhere.json")
+        (self.root / "elsewhere.json").write_text(json.dumps({"v": 1, "state": "done"}))
+        self.assertIsNone(member_state(run["run_dir"]))
+        not_a_folder = self.root / "teams" / "t" / "runs" / "r-file-aaaaaa"
+        not_a_folder.parent.mkdir(parents=True)
+        not_a_folder.write_text("")
+        self.assertIsNone(member_state(str(not_a_folder)))
+        self.claim(member=run, device="d-odd")
+        status.unlink()
+        status.write_text(json.dumps({"v": 1, "state": "queued"}))
+        with self.store.read() as connection:
+            row = next(row for row in device_rows(connection) if row["device_id"] == "d-odd")
+        self.assertEqual((row["stale"], row["holder"]["member_state"]), (False, None))
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any folder")
+    def test_unreadable_run_folder_parent_keeps_the_claim_live(self):
+        from ham.ledger.devices import member_state
+        run = self.member_run("r-lock-aaaaaa")
+        runs = Path(run["run_dir"]).parent
+        runs.chmod(0)
+        self.addCleanup(runs.chmod, 0o700)
+        self.assertIsNone(member_state(run["run_dir"]))
 
     def test_member_identity_comes_from_pi_team_environment(self):
         from ham.ledger.devices import device_member
