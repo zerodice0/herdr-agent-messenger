@@ -16,6 +16,7 @@ from typing import Any, Callable, Iterator, Mapping
 
 from ham.ledger.remote import RemoteLedger
 from ham.ledger.display_repair import load as load_display_repair
+from ham.ledger import display_clear
 from ham.ledger.settings import RepoSettings
 from ham.ledger.status import AgentRegistry
 from ham.ledger.store import LedgerError, LedgerStore
@@ -79,6 +80,9 @@ def maintenance_pending(store: LedgerStore) -> bool:
         if connection.execute("SELECT 1 FROM ledger_meta WHERE key='registry-refresh-pending'").fetchone():
             return True
         if any(entry["state"] == "pending" for entry in load_display_repair(connection).values()):
+            return True
+        if display_clear.load(connection):
+            # Each request leaves on success, a mismatch or its retry budget.
             return True
         if connection.execute("SELECT 1 FROM outbox WHERE state='pending' LIMIT 1").fetchone():
             return True

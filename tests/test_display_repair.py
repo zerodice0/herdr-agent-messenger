@@ -516,6 +516,9 @@ class DisplayRepairTest(unittest.TestCase):
         self.template["agents"] = []
         self.registry.reconcile(self.snapshot(), now=190, refresh_display=False)
         self.assertEqual(self.registry.list(), [])
+        # The released HAM border is queued for its own clear; this case covers
+        # only the device-token retry, so let that border be gone already.
+        self.herdr.labels["pane"] = ""
         self.herdr.metadata["pane"]["tokens"].update(phone="stale phone", emu="stale emulator")
         self.herdr.metadata_fails = True
         result = self.registry._refresh_display({"pane"}, feature_invoked=True, now=200)

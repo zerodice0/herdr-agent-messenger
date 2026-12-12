@@ -303,6 +303,62 @@ class LedgerDisplay:
                 result["skipped"].append(pane_id)
         return result
 
+    def clear_released_border(self, pane_id: str, entry: Mapping[str, Any]) -> str:
+        """Clear the exact HAM border an agent left on a still-open shell.
+
+        Returns ``cleared`` or ``stale`` (nothing left to do) or ``retry``.
+        Every condition is re-read under the pane's display lock, right before
+        the rename: no active ledger row, the same terminal, no live agent and
+        a border equal to the label HAM recorded. Herdr has no conditional
+        rename, so a rename by the user between that read and the write is the
+        one window this cannot close.
+        """
+        terminal_id = str(entry["terminal_id"])
+        label = entry["label"]
+        if not isinstance(label, str) or not label:
+            return "stale"
+        try:
+            with self.store.display_lock(self.store.host, pane_id):
+                with self.store.read() as connection:
+                    latest = connection.execute(
+                        "SELECT agent_id,active FROM agents WHERE host=? AND terminal_id=? "
+                        "ORDER BY generation DESC LIMIT 1", (self.store.host, terminal_id)).fetchone()
+                    occupied = connection.execute(
+                        "SELECT 1 FROM agents WHERE host=? AND active=1 AND (terminal_id=? OR pane_id=?)",
+                        (self.store.host, terminal_id, pane_id)).fetchone()
+                # A newer generation on this terminal, even one that has already
+                # ended again, replaced the ownership this request was made for.
+                if (occupied is not None or latest is None or latest["active"]
+                        or latest["agent_id"] != entry["agent_id"]):
+                    return "stale"
+                # Herdr's pane record names its agent, so this one read is the
+                # whole fresh check, taken last, right before the rename.
+                try:
+                    pane_result = self.runner(["pane", "get", pane_id])
+                except (OSError, subprocess.SubprocessError):
+                    return "retry"
+                if not _succeeded(pane_result):
+                    return "retry"
+                container = _payload(pane_result).get("result")
+                pane = container.get("pane") if isinstance(container, dict) else None
+                if not isinstance(pane, dict):
+                    return "retry"
+                if pane.get("pane_id") != pane_id or pane.get("terminal_id") != terminal_id:
+                    return "stale"
+                if pane.get("agent"):
+                    return "stale"
+                if pane.get("label", "") != label:
+                    return "stale"
+                try:
+                    renamed = self.runner(["pane", "rename", pane_id, "--clear"])
+                except (OSError, subprocess.SubprocessError):
+                    return "retry"
+                return "cleared" if _succeeded(renamed) else "retry"
+        except LedgerError as error:
+            if error.code != "display_busy":
+                raise
+            return "retry"
+
     def _reclaim_candidate(self, agent: Mapping[str, Any], snapshot: Mapping[str, Any], *,
                            allow_repo_mismatch: bool = False) -> tuple[dict[str, Any], str] | None:
         from ham.ledger.status import recoverable_display_owner

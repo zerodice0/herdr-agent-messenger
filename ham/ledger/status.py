@@ -676,6 +676,15 @@ class AgentRegistry:
                     wake_terminals.append(terminal)
                     connection.execute("UPDATE agents SET active=0,last_seen=? WHERE agent_id=?", (at, old["agent_id"]))
                     self._status(connection, old["agent_id"], "turn_state", "unknown", at)
+                    # Only this full sweep proves the agent left while the same
+                    # terminal stayed open as a shell. Remember the exact border
+                    # HAM still owns so the projector can clear it under the lock.
+                    owned = old["last_ham_label"]
+                    if (terminals is None and not observed_agent and terminal in locations
+                            and owned and borders.get(terminal) == owned):
+                        from ham.ledger import display_clear
+                        display_clear.record(connection, locations[terminal]["pane_id"], terminal,
+                                             old["agent_id"], owned, at)
             for terminal, value in observed.items():
                 old = active.get(terminal)
                 same = old and all(old[key] == value[key] for key in ("session_ref", "client", "repo_id"))
@@ -1036,11 +1045,7 @@ class AgentRegistry:
         at = time.time() if now is None else now
         try:
             from ham.ledger.display import LedgerDisplay
-            runner = self.display_runner
-            if runner is None:
-                runner = lambda command: run_bounded_command(
-                    [herdr_executable(environment), *command], timeout=budget_timeout(10), environment=environment)
-            display = LedgerDisplay(self.store, runner=runner)
+            display = LedgerDisplay(self.store, runner=self._display_runner(environment))
             # Include pending shell device cleanup even without registry changes.
             with self.store.read() as connection:
                 queued = display_repair.load(connection)
@@ -1142,9 +1147,76 @@ class AgentRegistry:
             # The registry transaction has committed. Projection is advisory.
             result["failed"].extend(sorted(pane_ids - set(result["updated"]) - set(result["failed"])))
             diagnostics.append(str(error))
+        if snapshot is not None:
+            try:
+                diagnostics.extend(self._clear_released_borders(snapshot, environment, at))
+            except Exception as error:
+                diagnostics.append(str(error))
         for detail in diagnostics:
             self._display_failure(detail)
         return result
+
+    def _display_runner(self, environment: Mapping[str, str] | None) -> Callable[[Sequence[str]], Any]:
+        runner = self.display_runner
+        if runner is None:
+            runner = lambda command: run_bounded_command(
+                [herdr_executable(environment), *command], timeout=budget_timeout(10), environment=environment)
+        return runner
+
+    def _clear_released_borders(self, snapshot: Mapping[str, Any],
+                                environment: Mapping[str, str] | None, now: float) -> list[str]:
+        """Retry clearing borders left by agents that just exited into a shell.
+
+        Entries survive until the clear succeeds, the pane no longer matches
+        what was recorded, or the same bounded budget as display repair runs out.
+        """
+        from ham.ledger import display_clear
+        from ham.ledger.display import LedgerDisplay
+
+        with self.store.read() as connection:
+            queued = display_clear.load(connection)
+        if not queued:
+            return []
+        panes = {pane["pane_id"]: pane for pane in snapshot["panes"]}
+        display = LedgerDisplay(self.store, runner=self._display_runner(environment))
+        finished: set[str] = set()
+        retried: set[str] = set()
+        diagnostics: list[str] = []
+        for pane_id, entry in sorted(queued.items()):
+            pane = panes.get(pane_id)
+            label = None if pane is None else pane.get("label", "")
+            if (pane is None or pane.get("terminal_id") != entry["terminal_id"]
+                    or label != entry["label"]):
+                finished.add(pane_id)
+                continue
+            if now < entry["next_try_at"]:
+                continue
+            try:
+                outcome = display.clear_released_border(pane_id, entry)
+            except Exception as error:
+                # An unexpected failure spends the same bounded budget as any
+                # other retry and never blocks the remaining panes.
+                diagnostics.append(f"Released border clear failed for {pane_id}: {error}")
+                outcome = "retry"
+            if outcome == "retry":
+                retried.add(pane_id)
+            else:
+                finished.add(pane_id)
+        if finished or retried:
+            with self.store.transaction() as connection:
+                entries = display_clear.load(connection)
+                before = json.dumps(entries, sort_keys=True)
+                for pane_id in finished | retried:
+                    if not display_clear.same_request(entries.get(pane_id), queued[pane_id]):
+                        continue
+                    if pane_id in finished:
+                        del entries[pane_id]
+                    elif display_clear.failed_attempt(entries[pane_id], now):
+                        del entries[pane_id]
+                        diagnostics.append(f"Could not clear the released border of {pane_id}; gave up.")
+                if json.dumps(entries, sort_keys=True) != before:
+                    display_clear.save(connection, entries)
+        return diagnostics
 
     def _display_failure(self, detail: str) -> None:
         message = "HAM display refresh failed after commit: " + detail
