@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sqlite3
 import subprocess
 import time
@@ -37,8 +38,12 @@ def _android_emulator(device_id: str) -> bool:
 
 MEMBER_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 MEMBER_STATUS_BYTES = 64 * 1024
-# pi-team run states (runtime/native/store.ts); anything else counts as ended.
+# pi-team run states (runtime/native/store.ts). Only a known ended state ends a claim;
+# any other or unreadable state keeps it live, since a wrong "ended" lets another caller take the device.
 MEMBER_LIVE_STATES = frozenset({"starting", "running"})
+MEMBER_ENDED_STATES = frozenset({"done", "failed", "paused", "timed_out", "stopped", "lost"})
+# Also ended: the run's pid no longer exists, or the run folder itself is gone.
+MEMBER_GONE_STATES = frozenset({"exited", "missing"})
 
 
 def device_member(environment: Mapping[str, str] | None = None) -> dict[str, str | None] | None:
@@ -64,23 +69,42 @@ def device_member(environment: Mapping[str, str] | None = None) -> dict[str, str
     return {"run_id": run_id, "run_dir": run_dir}
 
 
+def _read_member_status(path: Path) -> Any:
+    # Never block (a FIFO would hang every ledger caller) or follow a link; read only a regular file.
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_CLOEXEC", 0))
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return None
+        return json.loads(stream.read(MEMBER_STATUS_BYTES + 1)[:MEMBER_STATUS_BYTES])
+
+
 def member_state(run_dir: str | None) -> str | None:
-    """A member run's state from its pi-team status file: None when unknown (never stale)."""
+    """A member run's state from its pi-team status file.
+
+    Returns a known pi-team state, "exited" (live state but the pid is gone), "missing" (the run
+    folder does not exist) or None when unknown. Only an ended state, "exited" or "missing" makes
+    a claim stale; None and unrecognized states keep it live.
+    """
     if not run_dir:
         return None
     folder = Path(run_dir)
     try:
-        if not folder.is_dir():
-            return "missing"
-        with open(folder / "status.json", "rb") as stream:
-            status = json.loads(stream.read(MEMBER_STATUS_BYTES + 1)[:MEMBER_STATUS_BYTES])
+        if not stat.S_ISDIR(os.stat(folder).st_mode):
+            return None
     except FileNotFoundError:
+        return "missing"
+    except OSError:
         return None
+    try:
+        status = _read_member_status(folder / "status.json")
     except (OSError, ValueError):
         return None
     if not isinstance(status, dict) or not isinstance(status.get("state"), str):
         return None
     state = status["state"]
+    if state not in MEMBER_LIVE_STATES and state not in MEMBER_ENDED_STATES:
+        return None
     pid = status.get("pid")
     if state in MEMBER_LIVE_STATES and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
         try:
@@ -106,7 +130,7 @@ def device_rows(connection: sqlite3.Connection) -> list[dict[str, Any]]:
         keys = row.keys()
         member = row["member_run_id"] if "member_run_id" in keys else None
         state = member_state(row["member_run_dir"]) if member else None
-        member_live = state is None or state in MEMBER_LIVE_STATES
+        member_live = state not in MEMBER_ENDED_STATES and state not in MEMBER_GONE_STATES
         holder = {**{key: row[key] for key in HOLDER_FIELDS if key in keys},
                   "active": bool(row["active"]), "live": bool(row["live"]) and member_live}
         if member:
